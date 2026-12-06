@@ -94,8 +94,10 @@ brew install tesseract
 
 **Linux (Ubuntu/Debian):**
 ```bash
-sudo apt install tesseract-ocr
+sudo apt install tesseract-ocr tesseract-ocr-osd
 ```
+
+`tesseract-ocr-osd` lets clerk turn sideways pages upright before OCR. Homebrew's `tesseract` already includes it.
 
 **Verify:**
 ```bash

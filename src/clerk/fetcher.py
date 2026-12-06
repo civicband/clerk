@@ -30,6 +30,7 @@ from clerk.ocr_utils import (
     PERMANENT_ERRORS,
     FailureManifest,
     JobState,
+    detect_rotation,
     print_progress,
     retry_on_transient,
 )
@@ -61,6 +62,11 @@ PDF_CHUNK_SIZE = int(os.environ.get("PDF_CHUNK_SIZE", 20))
 # Timeout for PDF operations that might segfault (in seconds)
 PDF_READ_TIMEOUT = int(os.environ.get("PDF_READ_TIMEOUT", 60))
 PDF_CONVERT_TIMEOUT = int(os.environ.get("PDF_CONVERT_TIMEOUT", 300))  # 5 minutes
+
+# Turn sideways and upside-down page images upright before OCR (Tesseract OSD)
+OCR_AUTO_ROTATE = os.environ.get("OCR_AUTO_ROTATE", "true").lower() not in ("0", "false", "no")
+# OSD orientation confidence needed before a page is rotated
+OCR_OSD_MIN_CONFIDENCE = float(os.environ.get("OCR_OSD_MIN_CONFIDENCE", 2.0))
 
 
 # Detect if running under pytest (tests disable subprocess isolation for mocking)
@@ -142,32 +148,42 @@ def _safe_pdf_read(doc_path, timeout=PDF_READ_TIMEOUT):
         result_queue.join_thread()
 
 
+PDF_RENDER_DPI = 150
+
+
+def _render_pdf_chunk(doc_path, doc_image_dir_path, chunk_start, chunk_end, prefix) -> int:
+    """Render pages chunk_start..chunk_end of a PDF to PNGs named <page_number>.png.
+
+    Pages are rendered at PDF_RENDER_DPI with no fixed output size, so each image keeps
+    its page's aspect ratio. (A fixed width x height squashed landscape pages into portrait.)
+
+    Returns:
+        Number of pages rendered.
+    """
+    with tempfile.TemporaryDirectory() as temp_path:
+        pages = convert_from_path(  # pyright: ignore[reportOptionalCall]
+            doc_path,
+            fmt="png",
+            dpi=PDF_RENDER_DPI,
+            output_folder=temp_path,
+            first_page=chunk_start,
+            last_page=chunk_end,
+        )
+        for idx, page in enumerate(pages):
+            page_number = chunk_start + idx
+            page_image_path = f"{doc_image_dir_path}/{page_number}.png"
+            # Skip if exists (unless it's an agenda - agendas have prefix)
+            if os.path.exists(page_image_path) and not prefix:
+                continue
+            page.save(page_image_path, "PNG")
+    return len(pages)
+
+
 def _pdf_convert_worker(doc_path, doc_image_dir_path, chunk_start, chunk_end, prefix, result_queue):
     """Worker function to convert PDF to images in subprocess (can segfault safely)."""
-    import tempfile
-
     try:
-        from pdf2image import convert_from_path  # pyright: ignore[reportMissingImports]
-
-        with tempfile.TemporaryDirectory() as temp_path:
-            pages = convert_from_path(
-                doc_path,
-                fmt="png",
-                size=(1276, 1648),
-                dpi=150,
-                output_folder=temp_path,
-                first_page=chunk_start,
-                last_page=chunk_end,
-            )
-            # Save pages to final destination
-            for idx, page in enumerate(pages):
-                page_number = chunk_start + idx
-                page_image_path = f"{doc_image_dir_path}/{page_number}.png"
-                # Skip if exists (unless it's an agenda - agendas have prefix)
-                if not (os.path.exists(page_image_path) and not prefix):
-                    page.save(page_image_path, "PNG")
-
-        result_queue.put(("success", len(pages)))
+        page_count = _render_pdf_chunk(doc_path, doc_image_dir_path, chunk_start, chunk_end, prefix)
+        result_queue.put(("success", page_count))
     except Exception as e:
         result_queue.put(("error", type(e).__name__, str(e)))
 
@@ -823,6 +839,42 @@ class Fetcher:
                 failed_count=state.failed,
             )
 
+    def _auto_rotate_page(self, image_path: str) -> int:
+        """Turn a page image upright in place if Tesseract OSD finds it sideways or upside down.
+
+        The rotated image replaces the original, so OCR and the uploaded page image both
+        use the upright version.
+
+        Args:
+            image_path: Path to PNG page image
+
+        Returns:
+            Degrees the image was turned clockwise (0 if it was left as is)
+        """
+        if not OCR_AUTO_ROTATE:
+            return 0
+
+        angle = detect_rotation(
+            image_path, min_confidence=OCR_OSD_MIN_CONFIDENCE, dpi=PDF_RENDER_DPI
+        )
+        if angle == 0:
+            return 0
+
+        from PIL import Image  # Pillow is installed with pdf2image
+
+        with Image.open(image_path) as img:
+            # PIL rotates counter-clockwise; negative angle turns it clockwise
+            upright = img.rotate(-angle, expand=True)
+        upright.save(image_path, "PNG")
+
+        self.logger.log(
+            f"Rotated page image {angle} degrees clockwise",
+            operation="page_rotated",
+            page_image_path=image_path,
+            rotation_degrees=angle,
+        )
+        return angle
+
     def _ocr_with_tesseract(self, image_path: Path) -> str:
         """Extract text from image using Tesseract OCR.
 
@@ -1043,22 +1095,9 @@ class Fetcher:
                 elif PDF_SUPPORT:
                     # Direct call (for tests or when subprocess isolation is disabled)
                     try:
-                        with tempfile.TemporaryDirectory() as temp_path:
-                            pages = convert_from_path(  # pyright: ignore[reportOptionalCall]
-                                doc_path,
-                                fmt="png",
-                                size=(1276, 1648),
-                                dpi=150,
-                                output_folder=temp_path,
-                                first_page=chunk_start,
-                                last_page=chunk_end,
-                            )
-                            for idx, page in enumerate(pages):
-                                page_number = chunk_start + idx
-                                page_image_path = f"{doc_image_dir_path}/{page_number}.png"
-                                if os.path.exists(page_image_path) and not prefix:
-                                    continue
-                                page.save(page_image_path, "PNG")
+                        _render_pdf_chunk(
+                            doc_path, doc_image_dir_path, chunk_start, chunk_end, prefix
+                        )
                         success = True
                         error_msg = None
                     except Exception as e:
@@ -1131,6 +1170,7 @@ class Fetcher:
                         )
 
                     try:
+                        self._auto_rotate_page(page_image_path)
                         text = self._ocr_with_tesseract(Path(page_image_path))
 
                         with open(txt_filepath, "w", encoding="utf-8") as textfile:
