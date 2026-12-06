@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 from xml.etree.ElementTree import ParseError
 
 import httpx
+import pytest
 
 from clerk.ocr_utils import (
     CRITICAL_ERRORS,
@@ -358,3 +359,98 @@ def test_print_progress_with_failures():
     assert "[50/100]" in message
     assert "50.0% complete" in message
     assert "10 failed" in message
+
+
+OSD_SAMPLE = """Page number: 0
+Orientation in degrees: 270
+Rotate: {rotate}
+Orientation confidence: {confidence}
+Script: Latin
+Script confidence: 2.33
+"""
+
+
+@pytest.mark.parametrize("rotate", [90, 180, 270])
+def test_parse_osd_rotation_returns_rotate_value(rotate):
+    from clerk.ocr_utils import parse_osd_rotation
+
+    output = OSD_SAMPLE.format(rotate=rotate, confidence="12.5")
+    assert parse_osd_rotation(output, min_confidence=2.0) == rotate
+
+
+def test_parse_osd_rotation_upright_page():
+    from clerk.ocr_utils import parse_osd_rotation
+
+    assert parse_osd_rotation(OSD_SAMPLE.format(rotate=0, confidence="20"), 2.0) == 0
+
+
+def test_parse_osd_rotation_low_confidence_is_ignored():
+    from clerk.ocr_utils import parse_osd_rotation
+
+    assert parse_osd_rotation(OSD_SAMPLE.format(rotate=90, confidence="1.1"), 2.0) == 0
+
+
+@pytest.mark.parametrize("output", ["", "garbage", "Rotate: abc\nOrientation confidence: 9"])
+def test_parse_osd_rotation_unreadable_output(output):
+    from clerk.ocr_utils import parse_osd_rotation
+
+    assert parse_osd_rotation(output, 2.0) == 0
+
+
+def test_detect_rotation_parses_tesseract_output(mocker):
+    from clerk.ocr_utils import detect_rotation
+
+    run = mocker.patch(
+        "clerk.ocr_utils.subprocess.run",
+        return_value=subprocess.CompletedProcess(
+            args=[], returncode=0, stdout=OSD_SAMPLE.format(rotate=90, confidence="8"), stderr=""
+        ),
+    )
+
+    assert detect_rotation("page.png", min_confidence=2.0) == 90
+    cmd = run.call_args[0][0]
+    assert cmd[:3] == ["tesseract", "page.png", "stdout"]
+    assert "--psm" in cmd and cmd[cmd.index("--psm") + 1] == "0"
+
+
+def test_detect_rotation_returns_zero_when_tesseract_fails(mocker):
+    """Blank pages make tesseract OSD exit non-zero ("Too few characters")."""
+    from clerk.ocr_utils import detect_rotation
+
+    mocker.patch(
+        "clerk.ocr_utils.subprocess.run",
+        return_value=subprocess.CompletedProcess(
+            args=[], returncode=1, stdout="", stderr="Too few characters. Skipping this page"
+        ),
+    )
+
+    assert detect_rotation("page.png") == 0
+
+
+def test_detect_rotation_warns_once_when_osd_missing(mocker):
+    import clerk.ocr_utils as ocr_utils
+
+    mocker.patch.object(ocr_utils, "_osd_missing_warned", False)
+    log = mocker.patch.object(ocr_utils.logger, "log")
+    mocker.patch(
+        "clerk.ocr_utils.subprocess.run",
+        return_value=subprocess.CompletedProcess(
+            args=[], returncode=1, stdout="", stderr="Failed loading language 'osd'"
+        ),
+    )
+
+    assert ocr_utils.detect_rotation("a.png") == 0
+    assert ocr_utils.detect_rotation("b.png") == 0
+    assert log.call_count == 1
+    assert log.call_args.kwargs["operation"] == "osd_unavailable"
+
+
+@pytest.mark.parametrize(
+    "error", [FileNotFoundError("tesseract"), subprocess.TimeoutExpired("tesseract", 60)]
+)
+def test_detect_rotation_returns_zero_when_tesseract_cannot_run(mocker, error):
+    from clerk.ocr_utils import detect_rotation
+
+    mocker.patch("clerk.ocr_utils.subprocess.run", side_effect=error)
+
+    assert detect_rotation("page.png") == 0

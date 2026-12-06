@@ -770,3 +770,126 @@ def test_render_pdf_chunk_keeps_page_aspect_ratio(tmp_path, width_pt, height_pt)
     # 72 points per inch; allow 1px rounding from poppler
     assert abs(width_px - width_pt * PDF_RENDER_DPI / 72) <= 1
     assert abs(height_px - height_pt * PDF_RENDER_DPI / 72) <= 1
+
+
+def _osd_available() -> bool:
+    import subprocess
+
+    if shutil.which("tesseract") is None:
+        return False
+    langs = subprocess.run(["tesseract", "--list-langs"], capture_output=True, text=True)
+    return "osd" in langs.stdout.split()
+
+
+def _text_page(width=1275, height=1650):
+    """A white portrait page with lines of English text."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    img = Image.new("L", (width, height), 255)
+    draw = ImageDraw.Draw(img)
+    try:
+        font = ImageFont.load_default(size=28)
+    except TypeError:  # Pillow < 10.1 has no size argument
+        font = ImageFont.load_default()
+    line = "The regular meeting of the Township Committee was called to order at 7:30 PM."
+    for i in range(30):
+        draw.text((80, 80 + i * 48), line, fill=0, font=font)
+    return img
+
+
+class TestAutoRotatePage:
+    """Fetcher._auto_rotate_page turns sideways page images upright before OCR."""
+
+    @pytest.fixture
+    def fetcher(self, tmp_path, monkeypatch):
+        from unittest.mock import Mock
+
+        from clerk.fetcher import Fetcher
+
+        monkeypatch.setenv("STORAGE_DIR", str(tmp_path))
+        monkeypatch.setattr("clerk.fetcher.STORAGE_DIR", str(tmp_path))
+        fetcher = Fetcher({"subdomain": "test", "start_year": 2020, "pages": 0})
+        fetcher.logger = Mock()
+        return fetcher
+
+    def test_rotates_image_clockwise_by_detected_angle(self, fetcher, tmp_path, mocker):
+        from PIL import Image
+
+        page = tmp_path / "1.png"
+        img = Image.new("L", (200, 100), 255)
+        img.putpixel((0, 0), 0)  # black pixel in the top-left corner
+        img.save(page)
+        mocker.patch("clerk.fetcher.detect_rotation", return_value=90)
+
+        assert fetcher._auto_rotate_page(str(page)) == 90
+
+        with Image.open(page) as rotated:
+            assert rotated.size == (100, 200)
+            # Turning clockwise moves the top-left corner to the top-right
+            assert rotated.getpixel((99, 0)) == 0
+        assert fetcher.logger.log.call_args.kwargs["operation"] == "page_rotated"
+
+    def test_leaves_upright_image_unchanged(self, fetcher, tmp_path, mocker):
+        page = tmp_path / "1.png"
+        _text_page(200, 100).save(page)
+        before = page.read_bytes()
+        mocker.patch("clerk.fetcher.detect_rotation", return_value=0)
+
+        assert fetcher._auto_rotate_page(str(page)) == 0
+        assert page.read_bytes() == before
+
+    def test_disabled_by_setting(self, fetcher, tmp_path, mocker):
+        mocker.patch("clerk.fetcher.OCR_AUTO_ROTATE", False)
+        detect = mocker.patch("clerk.fetcher.detect_rotation", return_value=90)
+
+        assert fetcher._auto_rotate_page(str(tmp_path / "1.png")) == 0
+        detect.assert_not_called()
+
+    def test_do_ocr_job_rotates_before_ocr(self, fetcher, tmp_path, mocker):
+        from clerk.ocr_utils import FailureManifest
+
+        calls = []
+        mocker.patch("clerk.fetcher.PDF_SUPPORT", True)
+        mocker.patch("clerk.fetcher.PdfReader")
+        mocker.patch("clerk.fetcher.convert_from_path", return_value=[mocker.MagicMock()])
+        mocker.patch("clerk.fetcher.pm.hook.upload_static_file")
+        mocker.patch("os.listdir", return_value=["1.png"])
+        mocker.patch("builtins.open", mocker.mock_open())
+        mocker.patch("os.path.exists", side_effect=lambda path: not str(path).endswith(".txt"))
+        mocker.patch("os.makedirs")
+        mocker.patch("os.remove")
+        mocker.patch("os.utime")
+        mocker.patch("shutil.rmtree")
+        mocker.patch.object(
+            fetcher, "_auto_rotate_page", side_effect=lambda p: calls.append(("rotate", p))
+        )
+        mocker.patch.object(
+            fetcher, "_ocr_with_tesseract", side_effect=lambda p: calls.append(("ocr", str(p)))
+        )
+        pdf_dir = tmp_path / "test" / "pdfs" / "meeting"
+        pdf_dir.mkdir(parents=True)
+        (pdf_dir / "2024-01-01.pdf").write_bytes(b"fake pdf")
+        manifest = FailureManifest(str(tmp_path / "failures.jsonl"))
+
+        fetcher.do_ocr_job(("", "meeting", "2024-01-01"), manifest, "job_1")
+
+        image = f"{tmp_path}/test/images/meeting/2024-01-01/1.png"
+        assert calls == [("rotate", image), ("ocr", image)]
+        manifest.close()
+
+    @pytest.mark.skipif(not _osd_available(), reason="tesseract OSD data not installed")
+    @pytest.mark.parametrize("ccw", [90, 180, 270])
+    def test_real_tesseract_turns_page_upright(self, fetcher, tmp_path, ccw):
+        """End to end with real tesseract: a page scanned turned comes out upright."""
+        from PIL import Image
+
+        from clerk.ocr_utils import detect_rotation
+
+        page = tmp_path / "1.png"
+        _text_page().rotate(ccw, expand=True).save(page)
+
+        assert fetcher._auto_rotate_page(str(page)) == ccw
+
+        with Image.open(page) as img:
+            assert img.size == (1275, 1650)
+        assert detect_rotation(str(page)) == 0

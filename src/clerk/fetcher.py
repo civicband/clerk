@@ -30,6 +30,7 @@ from clerk.ocr_utils import (
     PERMANENT_ERRORS,
     FailureManifest,
     JobState,
+    detect_rotation,
     print_progress,
     retry_on_transient,
 )
@@ -61,6 +62,11 @@ PDF_CHUNK_SIZE = int(os.environ.get("PDF_CHUNK_SIZE", 20))
 # Timeout for PDF operations that might segfault (in seconds)
 PDF_READ_TIMEOUT = int(os.environ.get("PDF_READ_TIMEOUT", 60))
 PDF_CONVERT_TIMEOUT = int(os.environ.get("PDF_CONVERT_TIMEOUT", 300))  # 5 minutes
+
+# Turn sideways and upside-down page images upright before OCR (Tesseract OSD)
+OCR_AUTO_ROTATE = os.environ.get("OCR_AUTO_ROTATE", "true").lower() not in ("0", "false", "no")
+# OSD orientation confidence needed before a page is rotated
+OCR_OSD_MIN_CONFIDENCE = float(os.environ.get("OCR_OSD_MIN_CONFIDENCE", 2.0))
 
 
 # Detect if running under pytest (tests disable subprocess isolation for mocking)
@@ -833,6 +839,42 @@ class Fetcher:
                 failed_count=state.failed,
             )
 
+    def _auto_rotate_page(self, image_path: str) -> int:
+        """Turn a page image upright in place if Tesseract OSD finds it sideways or upside down.
+
+        The rotated image replaces the original, so OCR and the uploaded page image both
+        use the upright version.
+
+        Args:
+            image_path: Path to PNG page image
+
+        Returns:
+            Degrees the image was turned clockwise (0 if it was left as is)
+        """
+        if not OCR_AUTO_ROTATE:
+            return 0
+
+        angle = detect_rotation(
+            image_path, min_confidence=OCR_OSD_MIN_CONFIDENCE, dpi=PDF_RENDER_DPI
+        )
+        if angle == 0:
+            return 0
+
+        from PIL import Image  # Pillow is installed with pdf2image
+
+        with Image.open(image_path) as img:
+            # PIL rotates counter-clockwise; negative angle turns it clockwise
+            upright = img.rotate(-angle, expand=True)
+        upright.save(image_path, "PNG")
+
+        self.logger.log(
+            f"Rotated page image {angle} degrees clockwise",
+            operation="page_rotated",
+            page_image_path=image_path,
+            rotation_degrees=angle,
+        )
+        return angle
+
     def _ocr_with_tesseract(self, image_path: Path) -> str:
         """Extract text from image using Tesseract OCR.
 
@@ -1128,6 +1170,7 @@ class Fetcher:
                         )
 
                     try:
+                        self._auto_rotate_page(page_image_path)
                         text = self._ocr_with_tesseract(Path(page_image_path))
 
                         with open(txt_filepath, "w", encoding="utf-8") as textfile:

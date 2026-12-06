@@ -2,6 +2,7 @@
 
 import functools
 import json
+import os
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -217,3 +218,80 @@ def print_progress(state: JobState, subdomain: str) -> None:
         f"OCR Progress: [{processed}/{state.total_documents}] "
         f"{pct:.1f}% complete, {state.failed} failed | {eta_str}",
     )
+
+
+# Seconds to wait for one Tesseract orientation (OSD) run
+OSD_TIMEOUT = 60
+
+_osd_missing_warned = False
+
+
+def detect_rotation(image_path: str, min_confidence: float = 2.0, dpi: int = 150) -> int:
+    """Find how far a page image must turn clockwise to be upright.
+
+    Runs Tesseract orientation and script detection (``--psm 0``). Needs the ``osd``
+    traineddata to be installed.
+
+    Args:
+        image_path: Path to a page image
+        min_confidence: Orientation confidence below which the page is left as is
+        dpi: Image resolution, passed to Tesseract
+
+    Returns:
+        0, 90, 180 or 270: degrees to rotate the image clockwise. Returns 0 when OSD
+        is not confident, fails (blank page, too little text) or is not installed.
+        This function never raises for an OSD failure, so OCR can always go on.
+    """
+    global _osd_missing_warned
+
+    try:
+        result = subprocess.run(
+            ["tesseract", str(image_path), "stdout", "--psm", "0", "--dpi", str(dpi)],
+            capture_output=True,
+            text=True,
+            timeout=OSD_TIMEOUT,
+            # Same thread cap as OCR: see Fetcher._ocr_with_tesseract
+            env={**os.environ, "OMP_THREAD_LIMIT": os.environ.get("TESSERACT_OMP_THREADS", "1")},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 0
+
+    if result.returncode != 0:
+        if "osd" in result.stderr and not _osd_missing_warned:
+            _osd_missing_warned = True
+            logger.log(
+                "Tesseract OSD data not found: pages will not be auto-rotated. "
+                "Install tesseract-ocr-osd.",
+                level="warning",
+                operation="osd_unavailable",
+            )
+        return 0
+
+    return parse_osd_rotation(result.stdout, min_confidence)
+
+
+def parse_osd_rotation(osd_output: str, min_confidence: float) -> int:
+    """Read the clockwise correction from ``tesseract --psm 0`` output.
+
+    Tesseract prints ``Rotate: N``: the page content is turned N degrees
+    counter-clockwise, so turning the image N degrees clockwise makes it upright.
+
+    Returns:
+        0, 90, 180 or 270; 0 when the output is unreadable or confidence is below
+        min_confidence.
+    """
+    fields: dict[str, str] = {}
+    for line in osd_output.splitlines():
+        key, sep, value = line.partition(":")
+        if sep:
+            fields[key.strip()] = value.strip()
+
+    try:
+        rotate = int(fields["Rotate"])
+        confidence = float(fields["Orientation confidence"])
+    except (KeyError, ValueError):
+        return 0
+
+    if rotate not in (90, 180, 270) or confidence < min_confidence:
+        return 0
+    return rotate
