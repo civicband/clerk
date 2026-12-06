@@ -1,5 +1,7 @@
 """Tests for the Fetcher base class."""
 
+import shutil
+
 import pytest
 
 
@@ -739,3 +741,32 @@ def test_do_ocr_job_skips_fully_ocrd_chunks(tmp_path, mocker, monkeypatch):
     assert kwargs["last_page"] == 45
 
     manifest.close()
+
+
+@pytest.mark.skipif(shutil.which("pdftoppm") is None, reason="poppler (pdftoppm) not installed")
+@pytest.mark.parametrize(
+    ("width_pt", "height_pt"),
+    [(612, 792), (792, 612), (612, 1008)],  # letter portrait, letter landscape, legal
+    ids=["portrait", "landscape", "legal"],
+)
+def test_render_pdf_chunk_keeps_page_aspect_ratio(tmp_path, width_pt, height_pt):
+    """Rendered page images keep the PDF page's shape instead of a fixed portrait box."""
+    from PIL import Image
+    from pypdf import PdfWriter
+
+    from clerk.fetcher import PDF_RENDER_DPI, _render_pdf_chunk
+
+    pdf_path = tmp_path / "doc.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(width=width_pt, height=height_pt)
+    with open(pdf_path, "wb") as f:
+        writer.write(f)
+
+    rendered = _render_pdf_chunk(str(pdf_path), str(tmp_path), 1, 1, prefix="")
+
+    assert rendered == 1
+    with Image.open(tmp_path / "1.png") as img:
+        width_px, height_px = img.size
+    # 72 points per inch; allow 1px rounding from poppler
+    assert abs(width_px - width_pt * PDF_RENDER_DPI / 72) <= 1
+    assert abs(height_px - height_pt * PDF_RENDER_DPI / 72) <= 1
